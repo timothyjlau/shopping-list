@@ -373,7 +373,7 @@
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
     import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-    import { getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, onSnapshot, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+    import { getFirestore, doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, deleteField, FieldPath, onSnapshot, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
     // =========================================================================
     // 1. FIREBASE INITIALIZATION & ENVIRONMENT VARIABLES
@@ -896,10 +896,12 @@
       if (db && currentUser) {
         try {
           const { metaDoc } = getRoomRefs(currentRoom);
-          await setDoc(metaDoc, {
-            checkedMap: state.checkedMap,
-            updatedAt: Date.now()
-          }, { merge: true });
+          // Write only this key (merge would never remove a deleted map key)
+          const fp = new FieldPath('checkedMap', itemKey);
+          await updateDoc(metaDoc,
+            fp, nextChecked ? state.checkedMap[itemKey] : deleteField(),
+            'updatedAt', Date.now()
+          );
         } catch (err) {
           console.error("Error updating check state:", err);
         }
@@ -914,10 +916,10 @@
       if (db && currentUser) {
         try {
           const { metaDoc } = getRoomRefs(currentRoom);
-          await setDoc(metaDoc, {
+          await updateDoc(metaDoc, {
             checkedMap: {},
             updatedAt: Date.now()
-          }, { merge: true });
+          });
         } catch (err) {
           console.error("Error unchecking all:", err);
         }
@@ -975,11 +977,11 @@
       if (db && currentUser) {
         try {
           const { metaDoc } = getRoomRefs(currentRoom);
-          await setDoc(metaDoc, {
-            adhocItems: state.adhocItems,
-            checkedMap: state.checkedMap,
-            updatedAt: Date.now()
-          }, { merge: true });
+          await updateDoc(metaDoc,
+            'adhocItems', state.adhocItems,
+            new FieldPath('checkedMap', `adhoc::${adhocId}`), deleteField(),
+            'updatedAt', Date.now()
+          );
         } catch (err) {
           console.error("Error deleting adhoc item:", err);
         }
@@ -1056,6 +1058,7 @@
 
     async function resetRoomToDefaults() {
       const seeds = getDefaultSeedRecipes();
+      const seedIds = new Set(seeds.map(s => s.id));
       state.recipes = seeds;
       state.checkedMap = {};
       state.storeOverrides = {};
@@ -1066,17 +1069,19 @@
       if (db && currentUser) {
         try {
           const { metaDoc, recipesCol } = getRoomRefs(currentRoom);
-          // Delete existing recipe docs not in seeds
-          const existingSnap = await getDoc(metaDoc);
-          if (existingSnap.exists()) {
-            await setDoc(metaDoc, {
-              initialized: true,
-              roomCode: currentRoom,
-              checkedMap: {},
-              storeOverrides: {},
-              adhocItems: [],
-              updatedAt: Date.now()
-            });
+          // Full overwrite (no merge) so the maps are truly emptied
+          await setDoc(metaDoc, {
+            initialized: true,
+            roomCode: currentRoom,
+            checkedMap: {},
+            storeOverrides: {},
+            adhocItems: [],
+            updatedAt: Date.now()
+          });
+          // Remove custom recipes that aren't part of the defaults
+          const existing = await getDocs(recipesCol);
+          for (const d of existing.docs) {
+            if (!seedIds.has(d.id)) await deleteDoc(d.ref);
           }
           for (const rec of seeds) {
             await setDoc(doc(recipesCol, rec.id), rec);
@@ -1175,7 +1180,7 @@
           return `
             <div class="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden transition-colors duration-200">
               <div class="px-4 py-2.5 bg-slate-50/90 dark:bg-slate-800/70 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
-                <h3 class="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">${groupTitle}</h3>
+                <h3 class="text-xs font-bold uppercase tracking-wider text-slate-600 dark:text-slate-300">${escapeHtml(groupTitle)}</h3>
                 <span class="text-[11px] font-semibold text-slate-400 dark:text-slate-500">${items.length} item${items.length > 1 ? 's' : ''}</span>
               </div>
               <div class="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1267,7 +1272,7 @@
 
       container.innerHTML = state.recipes.map(rec => {
         const scale = Number(rec.scale) || 1;
-        const presets = rec.presets && rec.presets.length ? rec.presets : [1, 2, 3];
+        const presets = (rec.presets && rec.presets.length ? rec.presets : [1, 2, 3]).map(Number).filter(n => isFinite(n) && n > 0);
 
         return `
           <article class="bg-white dark:bg-slate-900 rounded-2xl border ${rec.active ? 'border-slate-200 dark:border-slate-800' : 'border-slate-200/60 dark:border-slate-800/50 opacity-65'} shadow-xs overflow-hidden transition">
@@ -1621,9 +1626,9 @@
         if (!rawText) return;
         const lines = rawText.split(/\n+/).map(l => l.replace(/^[-•*]\s*/, '').trim()).filter(Boolean);
         const listEl = document.getElementById('new-ingredients-list');
-        if (listEl.querySelectorAll('.ing-name').length > 0 && !listEl.querySelector('.ing-name').value) {
-          listEl.innerHTML = "";
-        }
+        listEl.querySelectorAll('.new-ing-row').forEach(r => {
+          if (!r.querySelector('.ing-name').value.trim()) r.remove();
+        });
         lines.forEach(line => {
           const parsed = parseRawIngredientLine(line);
           addIngredientFormRow(parsed);
@@ -1691,7 +1696,7 @@
           class="ing-qty col-span-2 px-2 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-900 dark:text-white" />
         <input type="text" placeholder="Unit (lb, cup)" value="${escapeAttr(prefill.unit || '')}"
           class="ing-unit col-span-2 px-2 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-900 dark:text-white" />
-        <input type="text" placeholder="Ingredient name" value="${escapeAttr(prefill.name || '')}" required
+        <input type="text" placeholder="Ingredient name" value="${escapeAttr(prefill.name || '')}"
           class="ing-name col-span-4 px-2 py-1.5 text-xs rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-900 dark:text-white" />
         <select class="ing-cat col-span-2 px-1.5 py-1.5 text-[11px] rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-900 dark:text-white">
           <option value="Produce">Produce</option>
@@ -1716,23 +1721,27 @@
 
     // Parses free-text lines like "1/4 cup miso paste" or "2 Tbsp. olive oil"
     function parseRawIngredientLine(line) {
-      const fractionMap = { '1/4': 0.25, '1/3': 0.33, '1/2': 0.5, '2/3': 0.67, '3/4': 0.75, '1/8': 0.125 };
-      const match = line.match(/^(\d+\s+\d+\/\d+|\d+\/\d+|\d+(?:\.\d+)?)\s*(cups?|tbsp\.?|tablespoons?|tsp\.?|teaspoons?|lbs?\.?|pounds?|oz\.?|ounces?|cans?|boxes?|packs?|cartons?|cloves?|bunches?|fillets?)?\s*(.*)$/i);
+      const parseFrac = (s) => {
+        const [n, d] = s.split('/').map(Number);
+        return d ? Math.round((n / d) * 1000) / 1000 : 0;
+      };
+      // Unit must be followed by whitespace, a period, or end of line (no partial-word matches)
+      const match = line.match(/^(\d+\s+\d+\/\d+|\d+\/\d+|\d+(?:\.\d+)?)\s*(?:(cups?|tbsp|tablespoons?|tsp|teaspoons?|lbs?|pounds?|oz|ounces?|cans?|boxes?|packs?|cartons?|cloves?|bunches?|fillets?)(?:\.|(?=\s|$)))?\s*(.*)$/i);
       if (!match) {
         return { qty: 1, unit: '', name: line };
       }
-      let rawQty = match[1].trim();
+      const rawQty = match[1].trim();
       let qty = 1;
-      if (rawQty.includes(' ')) {
+      if (/^\d+\s+\d+\/\d+$/.test(rawQty)) {
         const [w, f] = rawQty.split(/\s+/);
-        qty = Number(w) + (fractionMap[f] || 0);
-      } else if (fractionMap[rawQty]) {
-        qty = fractionMap[rawQty];
+        qty = Number(w) + parseFrac(f);
+      } else if (rawQty.includes('/')) {
+        qty = parseFrac(rawQty) || 1;
       } else {
         qty = parseFloat(rawQty) || 1;
       }
-      const unit = (match[2] || '').replace(/\.$/, '');
-      const name = (match[3] || line).trim();
+      const unit = match[2] || '';
+      const name = (match[3] || '').trim() || line;
       return { qty, unit, name };
     }
 
@@ -1801,7 +1810,7 @@
     }
 
     function escapeAttr(str) {
-      return String(str || '').replace(/"/g, '&quot;');
+      return escapeHtml(str);
     }
 
     // Boot Application
